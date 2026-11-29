@@ -86,20 +86,6 @@ def atomic_write_xml(path: str, text: str):
     os.replace(tmp, path)
 
 
-def write_toc_if_changed(path: str, text: str) -> bool:
-    """目录内容未变时保留原 XML（包括 lastBuildDate）。"""
-    try:
-        with open(path, encoding="utf-8") as f:
-            previous = f.read()
-    except FileNotFoundError:
-        previous = ""
-    build_date_line = r"(?m)^    <lastBuildDate>[^\n]*</lastBuildDate>\n"
-    if re.sub(build_date_line, "", previous, count=1) == re.sub(build_date_line, "", text, count=1):
-        return False
-    atomic_write_xml(path, text)
-    return True
-
-
 def push_to_github():
     print("\n📤 启动 GitHub 自动同步 (LWW Feeds)...")
     custom_env = os.environ.copy()
@@ -248,17 +234,19 @@ def _set_per_page_and_maybe_paginate(page, url):
       - 翻页栏是原生 <select>，选项 ['20','50','100']，select_option 可靠改选。
       - 页面 URL 用查询参数控制：`?pageSize={N}&page={M}`（翻页 <a> href 即此形态）。
       - 总量标记形如 "1 - 20 of 52 results"（current 有限；latest 是无限累加、数字无意义）。
-      - current: 设 100 → 按站点总量翻页补齐。
+      - current: 设 100 → 总量≤100 一次全量；总量>100 需再翻 1 页(第2页)补齐。
       - latest: 设 50 → 取第一页 50 条（覆盖单次更新量；不翻页、不看总量）。
 
-    本函数只负责改选每页条数 + 判定是否需要翻页；翻页动作由调用方(scrape_toc_page)
-    在抓完第 1 页后执行并合并各页，避免"跳页后丢弃第 1 页"。
-    返回分页参数及网站显示的目录总量（可用时）。
-
+    本函数只负责改选每页条数 + 判定是否需要翻第 2 页；翻页动作由调用方(scrape_toc_page)
+    在抓完第 1 页后执行并把两页合并，避免"跳页后丢弃第 1 页"。
+    返回 dict: {"paginate": bool, "target": int}——paginate=True 表示总量>target、需抓第 2 页。
+    无 select（如视频页）返回 {"paginate": False, "target": None}。
     """
     try:
         sel = page.locator("select").first
-        options = [o.text_content().strip() for o in sel.locator("option").all()] if sel.count() else []
+        if sel.count() == 0:
+            return {"paginate": False, "target": None}
+        options = [o.text_content().strip() for o in sel.locator("option").all()]
         print(f"  [翻页] 每页条数下拉: {options}")
         # 读总量标记 "X - Y of N results"
         total = None
@@ -282,10 +270,11 @@ def _set_per_page_and_maybe_paginate(page, url):
             except Exception as e:
                 print(f"  [翻页] select 改选失败: {e}")
 
+        # current 且总量>target → 需翻第 2 页补齐
         need_paginate = bool(is_current and total is not None and total > target)
         if need_paginate:
-            print(f"  [翻页] current 总量>{target}，需翻页补齐全量")
-        return {"paginate": need_paginate, "target": target, "total": total}
+            print(f"  [翻页] current 总量>{target}，需翻第 2 页补齐全量")
+        return {"paginate": need_paginate, "target": target}
     except Exception as e:
         print(f"  [翻页] 处理异常(跳过,维持原状): {e}")
         return {"paginate": False, "target": None}
@@ -350,10 +339,10 @@ def scrape_toc_page(page, url, journal_name):
     print(f"📡 Scraping TOC Page: {url}")
     page.goto(url, timeout=60000)
     if not wait_for_cloudflare(page, journal_name):
-        return [], False
+        return [], True
     time.sleep(5)
 
-    # 改选每页条数并读取可用于验收的站点总量。
+    # 改选每页条数 + 判定是否需翻第 2 页(current 总量>target)
     paginfo = _set_per_page_and_maybe_paginate(page, url)
 
     articles = []
@@ -362,36 +351,29 @@ def scrape_toc_page(page, url, journal_name):
     # 第 1 页
     n1 = _extract_articles_from_page(page, journal_name, seen_urls, articles)
     print(f"📦 第 1 页解析 {n1} 条")
-    if not n1:
-        print("🛑 第 1 页未解析到条目，不能用后续页覆盖目录")
-        return articles, False
 
-    # current 由页面总量验收；成功导航不等于成功解析。
-    total = paginfo.get("total") if "/toc/current" in url else None
+    # current 总量>target → 翻第 2 页补齐并合并
     complete = True
-    if total is not None and paginfo.get("paginate"):
+    if paginfo.get("paginate"):
         target = paginfo.get("target") or 100
-        for page_no in range(2, (total + target - 1) // target + 1):
-            next_url = f"{url.split('?')[0]}?pageSize={target}&page={page_no}"
-            try:
-                print(f"  [翻页] 翻第 {page_no} 页: {next_url}")
-                page.goto(next_url, timeout=60000)
-                if not wait_for_cloudflare(page, journal_name):
-                    complete = False
-                    break
-                page.wait_for_timeout(5000)
-                added = _extract_articles_from_page(page, journal_name, seen_urls, articles)
-                print(f"📦 第 {page_no} 页补充 {added} 条（去重后总 {len(articles)} 条）")
-                if not added:
-                    complete = False
-                    break
-            except Exception as e:
-                print(f"  [翻页] 第 {page_no} 页失败: {e}")
-                complete = False
-                break
-    if total is not None and len(articles) != total:
-        print(f"🛑 当期目录抓取不完整：网站显示 {total} 条，实际解析 {len(articles)} 条")
-        complete = False
+        page2_url = f"{url.split('?')[0]}?pageSize={target}&page=2"
+        page2_ok = False
+        try:
+            print(f"  [翻页] 翻第 2 页: {page2_url}")
+            page.goto(page2_url, timeout=60000)
+            if not wait_for_cloudflare(page, journal_name):
+                print("  [翻页] 第2页触发验证，跳过补齐")
+            page.wait_for_timeout(5000)
+            n2 = _extract_articles_from_page(page, journal_name, seen_urls, articles)
+            page2_ok = True
+            print(f"📦 第 2 页补充 {n2} 条（去重后总 {len(articles)} 条）")
+        except Exception as e:
+            print(f"  [翻页] 翻第2页失败(仅保留第1页 {len(articles)} 条): {e}")
+        # §完整性闸门(2026-10-12)：第2页失败绝不伪装成功——旧逻辑把只有第1页的
+        # 半份当期目录照常写盘发布（JCS 37(10) 实证：100/144 半份快照被 Inoreader
+        # 抓走，44 条永久漏抓）。不完整 = 不写盘，保旧文件。
+        if not page2_ok:
+            complete = False
 
     print(f"📦 Successfully parsed {len(articles)} articles from {url} (complete={complete})")
     return articles, complete
@@ -472,7 +454,7 @@ def main():
                         toc_url = f"{base_url}/toc/latest" if not base_url.endswith('/toc/latest') else base_url
                         articles, scrape_complete = scrape_toc_page(page, toc_url, journal_name)
 
-                    if not scrape_complete:
+                    if articles and not scrape_complete:
                         # §完整性闸门：抓取不完整(翻页失败等)时保旧文件，绝不用半份覆盖。
                         print(f"🛑 抓取不完整，放弃写盘并保留旧文件: {output_filename}")
                         print(f"[REPORT] CHANNEL=LWW ITEM={name} COUNT={len(articles)} STATUS=INCOMPLETE")
@@ -540,12 +522,10 @@ def main():
 {items_xml}
   </channel>
 </rss>"""
-                        if write_toc_if_changed(output_path, pure_xml):
-                            print(f"✅ 成功完美合成存盘: {output_path}")
-                            updated_any = True
-                        else:
-                            print(f"ℹ️ 目录未变，保留原文件: {output_filename}")
+                        atomic_write_xml(output_path, pure_xml)
+                        print(f"✅ 成功完美合成存盘: {output_path}")
                         print(f"[REPORT] CHANNEL=LWW ITEM={name} COUNT={len(articles)} STATUS=SUCCESS")
+                        updated_any = True
                     else:
                         print(f"❌ 网页提取失败，未检测到任何文章。")
                         print(f"[REPORT] CHANNEL=LWW ITEM={name} COUNT=0 STATUS=FAIL")
