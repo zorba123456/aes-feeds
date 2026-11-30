@@ -233,9 +233,14 @@ def _open_latest_issue(page, has_printed):
 
 
 def _activate_net_first_view(page):
-    """切换至网络首发视图；若无文献则快速返回 False，避免空等 15 秒。"""
+    """切换至网络首发视图，等候异步加载；空列表不得立即判无首发。"""
     if net_first_is_active(page):
-        return catalog_item_count(page) > 0
+        try:
+            page.wait_for_selector('#CataLogContent dd', timeout=NET_FIRST_SWITCH_WAIT_SECS * 1000)
+            return True
+        except Exception:
+            _log("     ℹ️ 网络首发视图暂未显示条目（继续抓当期目录）")
+            return False
     _log("     切换至 [网络首发]...")
     page.locator('#YearIssueTree dl#NetFirstYear em').click()
     time.sleep(1)
@@ -769,7 +774,9 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
         if view_name == "网络首发":
             if not _activate_net_first_view(page):
                 continue
-            if not _wait_print_issue_loaded(page, timeout_secs=NET_FIRST_SWITCH_WAIT_SECS):
+            # _wait_print_issue_loaded 仅适用于正刊（要求有期号且非首发）；
+            # 首发视图须独立校验，否则所有已读到的首发也会被当成空。
+            if not net_first_is_active(page) or catalog_item_count(page) == 0:
                 _log("     ℹ️ 网络首发视图无可读条目（继续抓当期目录）")
                 continue
         else:
@@ -803,6 +810,8 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
                 _log(f"  ⚠️ 期号不符: 期望 {target_issue}，页面 {issue_txt} → 待复查")
                 dump_debug_page(page, code, "issue_mismatch")
                 continue
+            # 已确认真实正刊视图已加载，此时立刻记录版式；稍后切到网络首发可能回不来。
+            _record_layout(page, code, name)
 
         for el in elements:
             a_tag = el.select_one('span.name a')
@@ -847,6 +856,24 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
                 "hash": h
             })
     return all_scraped_items, status, incomplete_reason
+
+
+def _record_layout(page, code, name):
+    """§2026-12-01：每晚抓成功后记录该刊页面结构指纹；结构变化时立即告警。"""
+    try:
+        from cnki_layout_monitor import check_layout, notify_layout_change
+    except Exception as e:
+        _log(f"  ⚠️ 版式监测模块不可用: {e}")
+        return
+    try:
+        status, detail = check_layout(page, code, name)
+        if status == "changed":
+            _log(f"  ⚠️ {name} {detail}")
+            notify_layout_change([(code, name, detail)])
+        elif status == "baseline":
+            _log(f"  🗂️ {name} 版式基线已建立")
+    except Exception as e:
+        _log(f"  ⚠️ 版式记录失败: {e}")
 
 
 def run_web_mode(targets):
@@ -923,10 +950,9 @@ def run_web_mode(targets):
                         continue
 
                     is_net_first_active = has_net_first_ui and net_first_is_active(page)
+                    # 期号树会先于文章列表加载；默认首发空白不是「该刊无首发」。
+                    # 视图切换后再判定，保留对晚到的首发条目的抓取机会。
                     has_net_first = has_net_first_ui
-                    if has_net_first_ui and is_net_first_active and catalog_item_count(page) == 0:
-                        has_net_first = False
-                        _log("  ℹ️ 该刊无网络首发文献，跳过网络首发视图")
 
                     all_scraped_items, scrape_status, incomplete_reason = _scrape_journal_views(
                         page, code, name, journal_start,
