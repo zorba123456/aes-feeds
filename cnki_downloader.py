@@ -45,6 +45,8 @@ JOURNAL_TIMEOUT_SECS = 300
 CAPTCHA_POLL_INTERVAL = 2
 CAPTCHA_LOG_INTERVAL = 30
 CATALOG_WAIT_SECS = 15
+LATEST_ISSUE_WAIT_SECS = 25          # 点最新一期后等文章列表（知网异步加载，默认页可能先显示「检索暂无数据」）
+LATEST_ISSUE_RETRY = 2               # 目录迟迟不出现时重点一次最新期
 NET_FIRST_SWITCH_WAIT_SECS = 3
 FEED_ITEM_LIMIT = 120  # XML/Inoreader 展示上限（当期目录+网络首发合并后）
 
@@ -135,6 +137,99 @@ def _wait_for_catalog(page, timeout_secs, label):
             return False
         _log(f"     ⚠️ {label}目录加载超时: {e}")
         return catalog_item_count(page) > 0
+
+
+def _catalog_progress(page):
+    """当前目录视图的快照：(文章条数, 标题, 视图, 期号)。
+
+    §2026-12-01：知网把「期号列表」和「文章列表」拆成两次异步渲染，且默认视图可能是
+    网络首发。旧代码只在「默认页已有文章」时才点最新一期 → 默认页空就直接跳过，
+    还报「网页上无新文献」（MRYX/YLMR/ZGQX 因此漏最新一期）。现在改为按「期号 + 文章
+    列表是否换成目标期」判定加载完成，不再拿默认页有没有文章当初条件。
+    """
+    try:
+        return page.evaluate(
+            """() => {
+                const cat = document.querySelector('#CataLogContent');
+                const net = document.querySelector('#YearIssueTree dl#NetFirstYear');
+                return {rows: cat ? cat.querySelectorAll('dd').length : 0,
+                        title: (cat?.innerText || '').replace(/\\s+/g, '').slice(0, 40),
+                        net: !!net && net.classList.contains('cur'),
+                        issue: (document.querySelector('span.date-list')?.innerText || '').trim()};
+            }"""
+        )
+    except Exception:
+        return {"rows": 0, "title": "", "net": False, "issue": ""}
+
+
+def _wait_print_issue_loaded(page, target_issue=None, timeout_secs=None, poll_secs=0.4, stable_secs=0.8):
+    """等当期目录真正加载：离开网络首发视图、期号出现、文章列表仍在变化后稳定下来。
+
+    target_issue 给定时额外要求期号区已切到该期（防止抢跑抓到上一期的残留 DOM）。
+    返回 True=目录已加载；False=超时仍无文章（调用方必须报「待复查」，不得当成无新增）。
+    """
+    deadline = time.time() + (LATEST_ISSUE_WAIT_SECS if timeout_secs is None else timeout_secs)
+    last = None
+    stable_since = 0.0
+    while True:
+        snap = _catalog_progress(page)
+        ready = (not snap["net"]) and bool(snap["issue"]) and snap["rows"] > 0
+        if target_issue and snap["issue"].replace(" ", "") != target_issue.replace(" ", ""):
+            ready = False
+        key = (snap["rows"], snap["title"], snap["net"], snap["issue"])
+        if key != last:
+            last = key
+            stable_since = time.time()
+        if ready and time.time() - stable_since >= stable_secs:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(poll_secs)
+
+
+def _read_notice_text(page):
+    try:
+        return (page.locator("#CataLogContent").inner_text(timeout=1500) or "").strip()[:40]
+    except Exception:
+        return ""
+
+
+def _open_latest_issue(page, has_printed):
+    """点开最新一期。返回 (目标期号文本或 None, 目录是否加载成功)。"""
+    if not has_printed:
+        return None, False
+    latest = page.locator('#YearIssueTree a[id^="yq"]').first
+    if latest.count() == 0:
+        return None, False
+    parent_dl = latest.locator("xpath=ancestor::dl")
+    dd_el = parent_dl.locator("dd")
+    if dd_el.is_hidden():
+        parent_dl.locator("dt").click()
+        time.sleep(1)
+    issue_no = (latest.inner_text() or "").strip()  # 形如 No.11
+    year = ""
+    try:
+        year = (parent_dl.locator("dt").first.inner_text() or "").strip()
+    except Exception:
+        pass
+    m = re.search(r"(\d+)", issue_no)
+    year_m = re.search(r"20\d\d", year)
+    target = f"{year_m.group(0) if year_m else year}年{m.group(1)}期" if m else None
+
+    for attempt in range(1, LATEST_ISSUE_RETRY + 1):
+        _log(f"     切换至 [当期目录] (最新期数) {issue_no} 第{attempt}次..." if attempt > 1
+             else f"     切换至 [当期目录] (最新期数) {issue_no}...")
+        try:
+            latest.click(timeout=5000)
+        except Exception as e:
+            _log(f"     ⚠️ 点击最新期失败: {e}")
+            return target, False
+        if _wait_print_issue_loaded(page, target_issue=target):
+            return target, True
+        notice = _read_notice_text(page)
+        _log(f"     ⚠️ 第{attempt}次未等到 {target or '最新期'} 目录"
+             + (f"（页面提示：{notice}）" if notice else ""))
+    return target, False
 
 
 def _activate_net_first_view(page):
@@ -644,6 +739,14 @@ def wait_for_captcha(page, code, name, journal_start):
 
 
 def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_printed, is_net_first_active):
+    """抓网络首发 + 当期目录，返回 (items, status)。
+
+    §2026-12-01 行为变更：
+      - 当期目录**不再依赖**「默认页有没有文章」：只要期号列表在，就独立点开最新一期并等目录加载。
+      - 目录等不到（例如知网提示「检索暂无数据，请稍后重试」）→ status="INCOMPLETE"，
+        由调用方报「待复查」，绝不再输出「网页上无新文献」冒充无新增。
+    status: "OK" | "INCOMPLETE"（附 incomplete_reason）
+    """
     views_to_scrape = []
     if has_net_first:
         views_to_scrape.append("网络首发")
@@ -656,27 +759,28 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
             views_to_scrape = ["当期目录", "网络首发"]
 
     all_scraped_items = []
+    status = "OK"
+    incomplete_reason = ""
     for view_name in views_to_scrape:
         _check_journal_timeout(journal_start, code, name, f"view_{view_name}")
         _log(f"  -> 正在抓取视图: {view_name}...")
 
+        target_issue = None
         if view_name == "网络首发":
             if not _activate_net_first_view(page):
                 continue
+            if not _wait_print_issue_loaded(page, timeout_secs=NET_FIRST_SWITCH_WAIT_SECS):
+                _log("     ℹ️ 网络首发视图无可读条目（继续抓当期目录）")
+                continue
         else:
-            current_classes = page.locator('#YearIssueTree dl#NetFirstYear').get_attribute("class") or "" if has_net_first else ""
-            if "cur" in current_classes or len(all_scraped_items) > 0:
-                _log("     切换至 [当期目录] (最新期数)...")
-                latest_issue_loc = page.locator('#YearIssueTree a[id^="yq"]').first
-                parent_dl = latest_issue_loc.locator("xpath=ancestor::dl")
-                dd_el = parent_dl.locator("dd")
-                if dd_el.is_hidden():
-                    parent_dl.locator("dt").click()
-                    time.sleep(1)
-                latest_issue_loc.click()
-                time.sleep(2)
-                _wait_for_catalog(page, CATALOG_WAIT_SECS, "当期")
-                time.sleep(1)
+            # 独立点开最新一期（不看默认页有没有文章）
+            target_issue, loaded = _open_latest_issue(page, has_printed)
+            if not loaded:
+                status = "INCOMPLETE"
+                incomplete_reason = f"最新期目录未加载({target_issue or '未知期号'})"
+                _log(f"  ⚠️ 最新期目录未加载，标记待复查（不再当作无新增）")
+                dump_debug_page(page, code, "latest_issue_not_loaded")
+                continue
 
         html = page.content()
         soup = BeautifulSoup(html, 'html.parser')
@@ -684,6 +788,21 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
         issue_txt = issue_el.get_text(strip=True) if issue_el else '未知期数'
         elements = soup.select('#CataLogContent dd')
         _log(f"     发现 {len(elements)} 篇文献")
+
+        if view_name == "当期目录":
+            if not elements:
+                status = "INCOMPLETE"
+                incomplete_reason = f"当期目录为空({issue_txt})"
+                dump_debug_page(page, code, "print_issue_empty")
+                continue
+            site_m = re.search(r'(\d+)\s*期', issue_txt)
+            want_m = re.search(r'(\d+)\s*期', target_issue or '')
+            if site_m and want_m and site_m.group(1) != want_m.group(1):
+                status = "INCOMPLETE"
+                incomplete_reason = f"期号不符(期望{target_issue}/实际{issue_txt})"
+                _log(f"  ⚠️ 期号不符: 期望 {target_issue}，页面 {issue_txt} → 待复查")
+                dump_debug_page(page, code, "issue_mismatch")
+                continue
 
         for el in elements:
             a_tag = el.select_one('span.name a')
@@ -727,7 +846,7 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
                 "issue": None if view_name == "网络首发" else issue_txt,
                 "hash": h
             })
-    return all_scraped_items
+    return all_scraped_items, status, incomplete_reason
 
 
 def run_web_mode(targets):
@@ -809,7 +928,7 @@ def run_web_mode(targets):
                         has_net_first = False
                         _log("  ℹ️ 该刊无网络首发文献，跳过网络首发视图")
 
-                    all_scraped_items = _scrape_journal_views(
+                    all_scraped_items, scrape_status, incomplete_reason = _scrape_journal_views(
                         page, code, name, journal_start,
                         has_net_first, has_printed, is_net_first_active
                     )
@@ -829,11 +948,15 @@ def run_web_mode(targets):
                         for item in upgrade_items:
                             dedup_log[item['hash']] = {"title": item['title'], "timestamp": time.time()}
                         generate_rss_xml(new_items, code, name, upgrade_items=upgrade_items)
+                    elif scrape_status == "OK":
+                        _log("  => 网页上无新文献（当期目录与网络首发均已读到，确为无新增）")
                     else:
-                        _log("  => 网页上无新文献")
+                        # §2026-12-01：读不到目录 ≠ 无新增。必须显式报待复查，避免假绿。
+                        _log(f"  ⚠️ 未取到完整目录（{incomplete_reason or '原因未知'}）→ 待复查，不写入、不报无新增")
 
                     elapsed = int(time.time() - journal_start)
-                    _log(f"  ✓ {name} 完成 ({elapsed}s)")
+                    suffix = "" if scrape_status == "OK" else f" [待复查: {incomplete_reason}]"
+                    _log(f"  ✓ {name} 完成 ({elapsed}s){suffix}")
 
                 except JournalTimeout as e:
                     _log(f"  ❌ 期刊超时，跳过: {e}")
