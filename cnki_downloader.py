@@ -47,7 +47,7 @@ CAPTCHA_LOG_INTERVAL = 30
 CATALOG_WAIT_SECS = 15
 LATEST_ISSUE_WAIT_SECS = 25          # 点最新一期后等文章列表（知网异步加载，默认页可能先显示「检索暂无数据」）
 LATEST_ISSUE_RETRY = 2               # 目录迟迟不出现时重点一次最新期
-NET_FIRST_SWITCH_WAIT_SECS = 3
+NET_FIRST_SWITCH_WAIT_SECS = 8
 FEED_ITEM_LIMIT = 120  # XML/Inoreader 展示上限（当期目录+网络首发合并后）
 
 
@@ -116,27 +116,9 @@ def captcha_passed(page):
 def net_first_is_active(page):
     try:
         classes = page.locator('#YearIssueTree dl#NetFirstYear').get_attribute("class") or ""
-        return "cur" in classes
+        return "cur" in classes.split()
     except Exception:
         return False
-
-
-def catalog_item_count(page):
-    try:
-        return page.locator('#CataLogContent dd').count()
-    except Exception:
-        return 0
-
-
-def _wait_for_catalog(page, timeout_secs, label):
-    try:
-        page.wait_for_selector('#CataLogContent dd', timeout=timeout_secs * 1000)
-        return True
-    except Exception as e:
-        if catalog_item_count(page) == 0:
-            return False
-        _log(f"     ⚠️ {label}目录加载超时: {e}")
-        return catalog_item_count(page) > 0
 
 
 def _catalog_progress(page):
@@ -232,22 +214,58 @@ def _open_latest_issue(page, has_printed):
     return target, False
 
 
-def _activate_net_first_view(page):
-    """切换至网络首发视图，等候异步加载；空列表不得立即判无首发。"""
-    if net_first_is_active(page):
+def _catalog_item_metadata(element):
+    company = element.select_one('.company')
+    if company is None:
+        return ''
+    return (company.get('title') or '').strip() or company.get_text(strip=True)
+
+
+def _catalog_item_signature(soup):
+    return tuple(
+        (clean_text_noise(anchor.get_text(strip=True)), _catalog_item_metadata(row))
+        for row in soup.select('#CataLogContent dd')
+        if (anchor := row.select_one('span.name a')) is not None
+    )
+
+
+def _activate_net_first_view(page, poll_secs=0.4, stable_secs=0.8):
+    """返回已验证的目录快照；标签高亮和旧目录非空不能证明切换完成。"""
+    selected = '#YearIssueTree dl#NetFirstYear.cur'
+    soup = BeautifulSoup(page.content(), 'html.parser')
+    previous = None
+    if not soup.select_one(selected):
+        previous = _catalog_item_signature(soup)
+        _log("     切换至 [网络首发]...")
         try:
-            page.wait_for_selector('#CataLogContent dd', timeout=NET_FIRST_SWITCH_WAIT_SECS * 1000)
-            return True
-        except Exception:
-            _log("     ℹ️ 网络首发视图暂未显示条目（继续抓当期目录）")
-            return False
-    _log("     切换至 [网络首发]...")
-    page.locator('#YearIssueTree dl#NetFirstYear em').click()
-    time.sleep(1)
-    if _wait_for_catalog(page, NET_FIRST_SWITCH_WAIT_SECS, "网络首发"):
-        return True
-    _log("     跳过 [网络首发]（该刊暂无网络首发文献）")
-    return False
+            page.locator('#YearIssueTree dl#NetFirstYear em').click(timeout=5000)
+        except Exception as e:
+            _log(f"     ⚠️ 点击网络首发失败: {e}")
+            return None
+        soup = BeautifulSoup(page.content(), 'html.parser')
+
+    deadline = time.monotonic() + NET_FIRST_SWITCH_WAIT_SECS
+    last_ready = None
+    stable_since = 0.0
+    while True:
+        now = time.monotonic()
+        signature = _catalog_item_signature(soup)
+        # 正刊 .company 是页码（包括「401-408」「1-3+30」「496」），不是首发日期。
+        ready = (
+            soup.select_one(selected) is not None and bool(signature) and signature != previous
+            and all(title and parse_cnki_pubdate(metadata) for title, metadata in signature)
+        )
+        if not ready:
+            last_ready = None
+        elif signature != last_ready:
+            last_ready, stable_since = signature, now
+        elif now - stable_since >= stable_secs:
+            # 用验证过的同一份 HTML 提取，避免第二次读取撞上重渲染。
+            return soup
+        if now >= deadline:
+            return None
+        time.sleep(poll_secs)
+        soup = BeautifulSoup(page.content(), 'html.parser')
 
 
 def dump_debug_page(page, code, reason):
@@ -458,6 +476,7 @@ def load_existing_feed_items(journal_code):
                 "description": d_el.text if d_el is not None else "",
                 "pubDate": p_el.text if p_el is not None else "",
                 "guid": g_el.text if g_el is not None else "",
+                "issue": item_el.findtext("category"),
             })
     except Exception as e:
         _log(f"  ⚠️ 读取现有 XML 失败: {e}")
@@ -485,6 +504,12 @@ def _apply_net_first_upgrade_metadata(upgrade_item, existing_entry):
 def classify_scraped_items(all_scraped_items, dedup_log, existing_items):
     """将爬取结果分为新文献与「网络首发→当期目录」升级文献。"""
     existing_by_clean = _build_existing_index(existing_items)
+    # 同刊已编期的文章优先，同轮抓取顺序不能决定哪个版本保留。
+    issue_prefix = re.compile(r'^(?:\[当期目录\]\s*)?\[\s*\d{4}\s*年\s*\d+\s*期\s*\]')
+    published_titles = {
+        get_clean_title(item.get("title", "")) for item in (*existing_items, *all_scraped_items)
+        if item.get("issue") or issue_prefix.match(item.get("title", ""))
+    }
     upgrade_items = []
     new_items = []
     seen_hashes_this_run = set()
@@ -496,6 +521,10 @@ def classify_scraped_items(all_scraped_items, dedup_log, existing_items):
         seen_hashes_this_run.add(h)
 
         title = item.get("title", "")
+        if title.startswith("[网络首发]") and (
+            not item.get("pubDate") or get_clean_title(title) in published_titles
+        ):
+            continue
         # §2026-09-17：升级判定改用 issue 字段（当期目录条目必有期数）。
         # 旧条件 title.startswith("[当期目录]") 在标题前缀改为 "[2026年09期] …"（前缀革新后）
         # 永远不成立 → 首发→编期升级整条路径失效（ZBFX 兰州市篇两条并存共用 guid 的根因之一）。
@@ -507,8 +536,10 @@ def classify_scraped_items(all_scraped_items, dedup_log, existing_items):
             if old_title.startswith("[当期目录]"):
                 continue
             log_net_first = old_title.startswith("[网络首发]")
-            xml_net_first = existing_entry and existing_entry.get("title", "").startswith("[网络首发]")
-            if log_net_first or xml_net_first:
+            # 历史 XML 中无有效首发日期的误标条目，不得把错误 GUID 传给正刊。
+            xml_net_first = (existing_entry and existing_entry.get("pubDate")
+                             and existing_entry.get("title", "").startswith("[网络首发]"))
+            if xml_net_first or (not existing_entry and log_net_first):
                 if existing_entry:
                     _apply_net_first_upgrade_metadata(item, existing_entry)
                 upgrade_items.append(item)
@@ -744,7 +775,7 @@ def wait_for_captcha(page, code, name, journal_start):
 
 
 def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_printed, is_net_first_active):
-    """抓网络首发 + 当期目录，返回 (items, status)。
+    """抓网络首发 + 当期目录，返回 (items, status, incomplete_reason)。
 
     §2026-12-01 行为变更：
       - 当期目录**不再依赖**「默认页有没有文章」：只要期号列表在，就独立点开最新一期并等目录加载。
@@ -772,25 +803,25 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
 
         target_issue = None
         if view_name == "网络首发":
-            if not _activate_net_first_view(page):
-                continue
-            # _wait_print_issue_loaded 仅适用于正刊（要求有期号且非首发）；
-            # 首发视图须独立校验，否则所有已读到的首发也会被当成空。
-            if not net_first_is_active(page) or catalog_item_count(page) == 0:
-                _log("     ℹ️ 网络首发视图无可读条目（继续抓当期目录）")
+            soup = _activate_net_first_view(page)
+            if soup is None:
+                status = "INCOMPLETE"
+                reason = "网络首发目录未验证"
+                incomplete_reason = '；'.join(filter(None, (incomplete_reason, reason)))
+                _log(f"  ⚠️ {reason}，标记待复查（仍保留已验证的正刊）")
                 continue
         else:
             # 独立点开最新一期（不看默认页有没有文章）
             target_issue, loaded = _open_latest_issue(page, has_printed)
             if not loaded:
                 status = "INCOMPLETE"
-                incomplete_reason = f"最新期目录未加载({target_issue or '未知期号'})"
+                reason = f"最新期目录未加载({target_issue or '未知期号'})"
+                incomplete_reason = '；'.join(filter(None, (incomplete_reason, reason)))
                 _log(f"  ⚠️ 最新期目录未加载，标记待复查（不再当作无新增）")
                 dump_debug_page(page, code, "latest_issue_not_loaded")
                 continue
+            soup = BeautifulSoup(page.content(), 'html.parser')
 
-        html = page.content()
-        soup = BeautifulSoup(html, 'html.parser')
         issue_el = soup.select_one('span.date-list')
         issue_txt = issue_el.get_text(strip=True) if issue_el else '未知期数'
         elements = soup.select('#CataLogContent dd')
@@ -799,14 +830,16 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
         if view_name == "当期目录":
             if not elements:
                 status = "INCOMPLETE"
-                incomplete_reason = f"当期目录为空({issue_txt})"
+                reason = f"当期目录为空({issue_txt})"
+                incomplete_reason = '；'.join(filter(None, (incomplete_reason, reason)))
                 dump_debug_page(page, code, "print_issue_empty")
                 continue
             site_m = re.search(r'(\d+)\s*期', issue_txt)
             want_m = re.search(r'(\d+)\s*期', target_issue or '')
             if site_m and want_m and site_m.group(1) != want_m.group(1):
                 status = "INCOMPLETE"
-                incomplete_reason = f"期号不符(期望{target_issue}/实际{issue_txt})"
+                reason = f"期号不符(期望{target_issue}/实际{issue_txt})"
+                incomplete_reason = '；'.join(filter(None, (incomplete_reason, reason)))
                 _log(f"  ⚠️ 期号不符: 期望 {target_issue}，页面 {issue_txt} → 待复查")
                 dump_debug_page(page, code, "issue_mismatch")
                 continue
@@ -825,10 +858,7 @@ def _scrape_journal_views(page, code, name, journal_start, has_net_first, has_pr
                 link = link_href
             author_tag = el.select_one('.author')
             author = clean_text_noise(author_tag.get_text(strip=True)) if author_tag else ''
-            company_tag = el.select_one('.company')
-            company_txt = company_tag.get('title', '').strip() if company_tag else ''
-            if not company_txt and company_tag:
-                company_txt = company_tag.get_text(strip=True)
+            company_txt = _catalog_item_metadata(el)
             if view_name == "网络首发":
                 enhanced_title = f"[网络首发] {raw_title}"
                 pub_date = parse_cnki_pubdate(company_txt)
