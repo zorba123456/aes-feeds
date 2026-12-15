@@ -4,8 +4,15 @@
     <title>协和医学杂志 - CNKI Feeds</title>
     <link>https://github.com/zorba123456/aes-feeds</link>
     <description>知网文献推送: 协和医学杂志</description>
-    <pubDate>Fri, 11 Dec 2026 09:42:19 GMT</pubDate>
+    <pubDate>Tue, 15 Dec 2026 09:24:20 GMT</pubDate>
     <generator>Lit Auto Pipeline V2.1.1</generator>
+    <item>
+      <title>[网络首发] 北京协和医院手术麻醉不良事件分析及质量改进体系构建——基于美国QSRS的比较研究</title>
+      <link>https://kns.cnki.net/kcms2/article/abstract?v=F6SGe4zSeeSBXMLTvPN6p6P7Y0voExMdeepFC2a6-xUYhxVCUBw0gjx_nmFAanT2x_c6YEIqoFR9iwbmTSGPMOGX8OfP-CW8VvjMYJxOWylZEzQHO5XbCZbPvgy5URlyJl7GNIooaDD2yeyjV5inpLwIM7FQNvc1CWt8KllmCw0FGJ4YVY2NQA==</link>
+      <description>&lt;b&gt;期数：&lt;/b&gt;网络首发&lt;br&gt;&lt;b&gt;出版日期/发布时间：&lt;/b&gt;2026-12-15 13:35:34&lt;br&gt;&lt;b&gt;作者：&lt;/b&gt;王瑞;苏晓欣;王亚婷;王书畅;申乐;马小军;蔡志玲;</description>
+      <guid isPermaLink="false">caf127dc7bf03056ac9a67e9aba40264</guid>
+      <pubDate>Tue, 15 Dec 2026 05:35:34 GMT</pubDate>
+    </item>
     <item>
       <title>[网络首发] ICU 医护人员声门下分泌物引流实施障碍认知与常规使用关联研究</title>
       <link>https://kns.cnki.net/kcms2/article/abstract?v=X-x4mpmC3ZQtuHxfcbn-8l5zaLPgSDQ7e20jh3Hx4ImyeU8g6W5TaGxWX6F2XfW1J3swJcK7sUE0rWg7_fhylhNSl2_uRZpIHtTpwJvPwG73om_0GRtDLJuZ6ptakOR5gIstXngWzQ06xePHA50vL0-6jUz_0VOzjuYhcOq9Byo5Ukt9j4sPKw==</link>
@@ -861,13 +868,6 @@
       <guid isPermaLink="false">0149544c66fdd30698883c99ed002562</guid>
       <category>2026年06期</category>
       <pubDate>Thu, 10 Sep 2026 03:37:44 GMT</pubDate>
-    </item>
-    <item>
-      <title>[网络首发] 痛风性关节炎围术期管理中国专家共识（2025）</title>
-      <link>https://kns.cnki.net/kcms2/article/abstract?v=sb6TFb_dKpprgsul9ZW9lYXH7OPb6HpBEeOl-L-5Y7m4cTTIRP6kYrWvDdRQM3xq2RVZikaKDQ2vrO0CpAhjquRH1_OrBNNbIjYV1kqsM1-oa6rM5FZc-Fov0mwjkzr7Tj_SegK9j1IZUt8fCHWjawv57_7yULlqU5jjgGlZJU50-cYFAftpcA==&amp;uniplatform=NZKPT&amp;language=CHS</link>
-      <description>&lt;b&gt;期数：&lt;/b&gt;网络首发&lt;br&gt;&lt;b&gt;出版日期/发布时间：&lt;/b&gt;2026-09-07 15:50:20&lt;br&gt;&lt;b&gt;作者：&lt;/b&gt;中华医学会骨科学分会关节外科学组;马信龙;王坤正;翁习生;彭慧明;张丽帆;</description>
-      <guid isPermaLink="false">f6116d25942042c2ee957ef4f0da6418</guid>
-      <pubDate>Mon, 07 Sep 2026 07:50:20 GMT</pubDate>
     </item>
   </channel>
 </rss>
