@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 import json
 import time
 import hashlib
+import math
 import re
 import argparse
 import signal
@@ -41,6 +42,8 @@ DEDUP_EXPIRE_DAYS = 90
 USER_DATA_DIR = os.path.join(PROJECT_ROOT, "cnki_playwright_profile")
 PROXY_SERVER = "http://127.0.0.1:29758"
 CAPTCHA_WAIT_SECS = 600
+AUTO_CAPTCHA = False   # True 时先尝试自动通过易盾滑块（--auto-captcha）；失败→中止并转人工弹窗流程
+AUTO_CAPTCHA_TRIES = 2
 JOURNAL_TIMEOUT_SECS = 300
 CAPTCHA_POLL_INTERVAL = 2
 CAPTCHA_LOG_INTERVAL = 30
@@ -278,6 +281,10 @@ def dump_debug_page(page, code, reason):
         _log(f"  📄 调试页面已保存: {html_path} ({reason})")
     except Exception as e:
         _log(f"  ⚠️ 无法保存调试页面: {e}")
+
+
+class AutoCaptchaAbort(Exception):
+    """自动通过验证码失败：中止本轮，交由弹窗人工流程重跑。"""
 
 
 class JournalTimeout(Exception):
@@ -720,9 +727,123 @@ def run_rss_mode(targets):
     save_dedup_log(dedup_log)
     print("[RSS Mode] 执行完成！")
 
+def _yidun_find_offset(bg_bytes, piece_bytes):
+    """易盾 blockPuzzle 缺口定位：缺口处背景 = 拼图块灰度 × 约 0.6（压暗）。
+    用 residual = mean|bg - k*piece| 且 k∈[0.45,0.80] 找最小残差的 x。
+    （亮度相关/模板匹配会在平坦或高亮背景上误命中，已实测 2/5 失败。）"""
+    import cv2
+    import numpy as np
+    bg = cv2.imdecode(np.frombuffer(bg_bytes, np.uint8), cv2.IMREAD_GRAYSCALE).astype(np.float32)
+    piece = cv2.imdecode(np.frombuffer(piece_bytes, np.uint8), cv2.IMREAD_UNCHANGED)
+    alpha = piece[:, :, 3]
+    mask = cv2.erode((alpha >= 250).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    pg = cv2.cvtColor(piece[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    _, W = bg.shape
+    w = piece.shape[1]
+    best = None
+    for x in range(0, W - w + 1):
+        b = bg[:, x:x + w][mask]
+        pp = pg[mask]
+        k = float((b * pp).sum()) / (float((pp * pp).sum()) or 1.0)
+        if not (0.45 <= k <= 0.80):
+            continue
+        res = float(np.abs(b - k * pp).mean())
+        if best is None or res < best[0]:
+            best = (res, x)
+    return best[1] if best else None
+
+
+def _human_drag_tracks(distance, steps=None):
+    """先加速后减速的拖动位移序列（带离散抖动由调用方加）。"""
+    import random
+    if steps is None:
+        steps = random.randint(28, 42)
+    weights = []
+    for i in range(steps):
+        t = (i + 1) / steps
+        weights.append(max(math.sin(math.pi * min(1.0, t * 1.15)) * 0.9 + 0.1, 0.02))
+    s = sum(weights)
+    ints = [int(round(distance * w / s)) for w in weights]
+    ints[-1] += int(round(distance)) - sum(ints)
+    return ints
+
+
+def _auto_pass_captcha(page):
+    """尝试一次自动通过易盾滑块（Playwright mouse → CDP Input，Edge 下可保持按住）。
+    返回 True 表示页面已脱离验证码。"""
+    import base64
+    import random
+    try:
+        page.wait_for_selector(".verify-img-panel img", timeout=8000)
+        info = page.evaluate("""() => {
+            const imgs = Array.from(document.querySelectorAll('img')).filter(i => i.src.startsWith('data:'));
+            const s = document.querySelector('.verify-move-block');
+            const panel = document.querySelector('.verify-img-panel');
+            if (!s || !panel) return null;
+            const sb = s.getBoundingClientRect(), pb = panel.getBoundingClientRect();
+            return {imgs: imgs.map(i => ({src: i.src, nw: i.naturalWidth})),
+                    slider: {x: sb.x, y: sb.y, w: sb.width, h: sb.height},
+                    panel: {w: pb.width}};
+        }""")
+        if not info or len(info["imgs"]) < 2:
+            return False
+        bg_b = base64.b64decode(info["imgs"][0]["src"].split(",", 1)[1])
+        pc_b = base64.b64decode(info["imgs"][1]["src"].split(",", 1)[1])
+        off = _yidun_find_offset(bg_b, pc_b)
+        if off is None:
+            return False
+        scale = info["panel"]["w"] / info["imgs"][0]["nw"]
+        dist = off * scale
+        sx = info["slider"]["x"] + info["slider"]["w"] / 2
+        sy = info["slider"]["y"] + info["slider"]["h"] / 2
+        page.mouse.move(sx + random.uniform(-1, 1), sy + random.uniform(-1, 1))
+        time.sleep(random.uniform(0.15, 0.35))
+        page.mouse.down()
+        time.sleep(random.uniform(0.08, 0.18))
+        cur = sx
+        for d in _human_drag_tracks(dist):
+            cur += d
+            page.mouse.move(cur + random.uniform(-0.6, 0.6), sy + random.uniform(-1.2, 1.2))
+            time.sleep(random.uniform(0.012, 0.028))
+        over = random.uniform(2, 5)
+        page.mouse.move(cur + over, sy + random.uniform(-1, 1))
+        time.sleep(random.uniform(0.08, 0.16))
+        page.mouse.move(sx + dist, sy + random.uniform(-0.5, 0.5))
+        time.sleep(random.uniform(0.25, 0.45))
+        page.mouse.up()
+        time.sleep(2.5)
+        if captcha_passed(page):
+            return True
+        if not page_has_captcha(page):
+            return True
+        return False
+    except Exception as e:
+        _log(f"  ⚠️ 自动验证码尝试异常: {e}")
+        return False
+
+
 def wait_for_captcha(page, code, name, journal_start):
-    """当出现验证码时，触发系统通知和弹窗置顶提醒，等待人工滑动"""
+    """当出现验证码时：自动模式下先自动滑 2 次，失败则中止转人工弹窗流程；
+    人工模式下触发系统通知和弹窗置顶提醒，等待人工滑动。"""
     _log(f"⚠️ 触发安全验证: {name} ({code})")
+
+    if AUTO_CAPTCHA:
+        for attempt in range(1, AUTO_CAPTCHA_TRIES + 1):
+            _log(f"  🤖 自动通过验证码尝试 {attempt}/{AUTO_CAPTCHA_TRIES}...")
+            if _auto_pass_captcha(page):
+                _log("  ✅ 自动通过验证码")
+                time.sleep(2)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                    page.wait_for_selector("#CataLogContent dd, #YearIssueTree", timeout=15000)
+                except Exception as e:
+                    _log(f"  ⚠️ 自动通过后等待目录加载: {e}")
+                time.sleep(2)
+                return True
+            _log("  ⚠️ 本次自动尝试未通过")
+            time.sleep(1.5)
+        _log("  ❌ 自动通过失败 → 关闭浏览器，转人工弹窗流程")
+        raise AutoCaptchaAbort(f"{name} ({code}) 自动通过验证码失败")
 
     try:
         subtitle = f"正在抓取: {name}"
@@ -1014,6 +1135,8 @@ def run_web_mode(targets):
                     suffix = "" if scrape_status == "OK" else f" [待复查: {incomplete_reason}]"
                     _log(f"  ✓ {name} 完成 ({elapsed}s){suffix}")
 
+                except AutoCaptchaAbort:
+                    raise
                 except JournalTimeout as e:
                     _log(f"  ❌ 期刊超时，跳过: {e}")
                     dump_debug_page(page, code, "journal_timeout")
@@ -1030,8 +1153,8 @@ def run_web_mode(targets):
                 ctx.close()
             except Exception:
                 pass
+        save_dedup_log(dedup_log)
 
-    save_dedup_log(dedup_log)
     _log("[Web Mode] 深度抓取完成！")
 
 def _install_signal_handlers():
@@ -1053,7 +1176,14 @@ def main():
         "--reset-journal", metavar="CODE",
         help="删除该刊 XML 并清去重后再抓取（与 --journal 联用）"
     )
+    parser.add_argument(
+        "--auto-captcha", action="store_true",
+        help="验证码先自动滑（2 次），失败则中止本轮(exit 42)交人工弹窗流程"
+    )
     args = parser.parse_args()
+
+    global AUTO_CAPTCHA
+    AUTO_CAPTCHA = bool(args.auto_captcha)
 
     if args.mode == "web":
         _install_signal_handlers()
@@ -1076,7 +1206,12 @@ def main():
     if args.mode == 'rss':
         run_rss_mode(targets)
     elif args.mode == 'web':
-        run_web_mode(targets)
+        try:
+            run_web_mode(targets)
+        except AutoCaptchaAbort as e:
+            _log(f"⛔ {e} → 先推送本轮已写入的 XML，再交人工弹窗流程")
+            push_to_github()
+            sys.exit(42)
 
     push_to_github()
 
