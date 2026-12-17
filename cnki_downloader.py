@@ -773,8 +773,30 @@ def _auto_pass_captcha(page):
     返回 True 表示页面已脱离验证码。"""
     import base64
     import random
+
+    def _captcha_left():
+        """验证码框消失且已离开 verify 页才算脱离（避免中途态误判）。"""
+        try:
+            if captcha_passed(page):
+                return True
+            url = page.url.lower()
+            if "verify" not in url and page.locator(".verifybox, .verify-move-block").count() == 0:
+                return True
+        except Exception:
+            pass
+        return False
+
     try:
-        page.wait_for_selector(".verify-img-panel img", timeout=8000)
+        if _captcha_left():
+            return True
+        try:
+            page.wait_for_selector(".verify-img-panel img", timeout=8000)
+        except Exception:
+            # 等不到验证图：可能上次拖动已通过并跳回期刊页 → 复查再判
+            if _captcha_left():
+                return True
+            _log(f"  ⚠️ 未出现验证图且仍在验证页 (url={page.url[:70]}, title={page.title()!r})")
+            return False
         info = page.evaluate("""() => {
             const imgs = Array.from(document.querySelectorAll('img')).filter(i => i.src.startsWith('data:'));
             const s = document.querySelector('.verify-move-block');
@@ -811,14 +833,24 @@ def _auto_pass_captcha(page):
         page.mouse.move(sx + dist, sy + random.uniform(-0.5, 0.5))
         time.sleep(random.uniform(0.25, 0.45))
         page.mouse.up()
-        time.sleep(2.5)
-        if captcha_passed(page):
-            return True
-        if not page_has_captcha(page):
-            return True
+        # 松手后易盾要等服务端判定再跳回期刊页，最长等 10s（旧版只睡 2.5s 会误判失败）
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if _captcha_left():
+                return True
+            time.sleep(0.5)
+        try:
+            _log(f"  ⚠️ 自动尝试未脱离验证页 (url={page.url[:70]}, title={page.title()!r})")
+        except Exception:
+            pass
         return False
     except Exception as e:
         _log(f"  ⚠️ 自动验证码尝试异常: {e}")
+        try:
+            if _captcha_left():
+                return True
+        except Exception:
+            pass
         return False
 
 
